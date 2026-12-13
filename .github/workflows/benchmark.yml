@@ -85,7 +85,7 @@ jobs:
           echo "ImageOS=${ImageOS:-unknown} ImageVersion=${ImageVersion:-unknown}"
           test "$RUNNER_OS" = "Linux" || { echo "FAIL: not Linux"; exit 1; }
           test "$RUNNER_ENVIRONMENT" = "github-hosted" || { echo "FAIL: not a free github-hosted runner"; exit 1; }
-          nproc
+          echo "NPROC=$(nproc)"
           grep -m1 'model name' /proc/cpuinfo || true
           grep -E 'MemTotal|MemAvailable' /proc/meminfo || true
 
@@ -186,6 +186,7 @@ jobs:
           print("::group::BENCH_RESULTS")
           print(json.dumps(summary, indent=2))
           print("::endgroup::")
+          print("BENCH_JSON_LINE=" + json.dumps(summary, separators=(",", ":")))
           json.dump(summary, open("/tmp/bench-summary.json", "w"), indent=2)
           PY
 

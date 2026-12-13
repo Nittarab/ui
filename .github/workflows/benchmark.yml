@@ -1,0 +1,196 @@
+name: benchmark
+
+# Benchmark harness for shadcn-ui/ui package test jobs (react + helpers).
+# This is the ONLY workflow on this orphan branch. It runs on free
+# GitHub-hosted ubuntu-latest runners, checks out the immutable public
+# upstream SHA below, and measures the test command under two pool settings:
+#   baseline  -> vitest default pool (forks)
+#   vmthreads -> `--pool=vmThreads` (the single intentional change)
+#
+# Triggered by push to this exact branch (and manual workflow_dispatch).
+# It reads suite/arm/label from benchmark/run.json (push) or dispatch inputs.
+
+on:
+  push:
+    branches:
+      - benchmark/vmthreads
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "suite: react | helpers"
+        required: false
+        type: string
+      arm:
+        description: "arm: baseline | vmthreads"
+        required: false
+        type: string
+      label:
+        description: "run label (e.g. H1A)"
+        required: false
+        type: string
+
+# Read-only, no OIDC/packages/secrets, no self-hosted runners.
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_REPO: shadcn-ui/ui
+  UPSTREAM_SHA: c666d3cf934de461faf5ebfb24717cf06ab3bbd5
+
+jobs:
+  benchmark:
+    name: bench
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout harness (this branch)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout upstream source (immutable SHA)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_SHA }}
+          persist-credentials: false
+          path: src
+
+      - name: Read run config
+        run: |
+          python3 - <<'PY'
+          import json, os
+          cfg = json.load(open("benchmark/run.json"))
+          suite = os.environ.get("INPUT_SUITE") or cfg.get("suite")
+          arm = os.environ.get("INPUT_ARM") or cfg.get("arm")
+          label = os.environ.get("INPUT_LABEL") or cfg.get("label")
+          if suite not in ("react", "helpers"):
+              raise SystemExit(f"bad suite: {suite!r}")
+          if arm not in ("baseline", "vmthreads"):
+              raise SystemExit(f"bad arm: {arm!r}")
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"SUITE={suite}\n")
+              f.write(f"ARM={arm}\n")
+              f.write(f"LABEL={label}\n")
+          print(json.dumps({"suite": suite, "arm": arm, "label": label}, indent=2))
+          PY
+
+      - name: Verify runner (free GitHub-hosted Linux only)
+        run: |
+          set -euo pipefail
+          echo "RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT"
+          echo "RUNNER_OS=$RUNNER_OS"
+          echo "RUNNER_ARCH=$RUNNER_ARCH"
+          echo "RUNNER_NAME=$RUNNER_NAME"
+          echo "ImageOS=${ImageOS:-unknown} ImageVersion=${ImageVersion:-unknown}"
+          test "$RUNNER_OS" = "Linux" || { echo "FAIL: not Linux"; exit 1; }
+          test "$RUNNER_ENVIRONMENT" = "github-hosted" || { echo "FAIL: not a free github-hosted runner"; exit 1; }
+          nproc
+          grep -m1 'model name' /proc/cpuinfo || true
+          grep -E 'MemTotal|MemAvailable' /proc/meminfo || true
+
+      - name: Install Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.4
+          run_install: false
+
+      - name: Record toolchain
+        run: |
+          node --version
+          pnpm --version
+
+      - name: Install dependencies (fresh, no cache)
+        working-directory: src
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          node -e "console.log('vitest', require('./node_modules/vitest/package.json').version)"
+
+      - name: Run benchmark test command
+        run: |
+          set -uo pipefail
+          cd src
+
+          if [ "$SUITE" = "helpers" ]; then
+            PKG=packages/helpers
+            PKG_NAME="@shadcn/helpers"
+          else
+            PKG=packages/react
+            PKG_NAME="@shadcn/react"
+          fi
+
+          if [ "$ARM" = "vmthreads" ]; then
+            POOL_FLAG="--pool=vmThreads"
+            ARM_NAME="vmThreads"
+          else
+            POOL_FLAG=""
+            ARM_NAME="forks(default)"
+          fi
+
+          CMD="pnpm exec vitest run --reporter=default --reporter=json --outputFile=/tmp/vitest-results.json $POOL_FLAG"
+
+          echo "::group::Benchmark plan"
+          echo "LABEL=$LABEL"
+          echo "SUITE=$SUITE ($PKG_NAME)"
+          echo "ARM=$ARM_NAME"
+          echo "CMD=$CMD"
+          echo "::endgroup::"
+
+          cd "$PKG"
+          START=$(date +%s.%N)
+          bash "$GITHUB_WORKSPACE/benchmark/mem-sample.sh" /tmp/peak_mem_kb.txt -- \
+            bash -c "set -o pipefail; $CMD 2>&1 | tee /tmp/test.log"
+          RC=$?
+          END=$(date +%s.%N)
+
+          PEAK_KB=$(cat /tmp/peak_mem_kb.txt)
+          SAMPLES=$(cat /tmp/peak_mem_kb.txt.samples)
+
+          python3 - "$START" "$END" "$PEAK_KB" "$SAMPLES" "$RC" "$LABEL" "$SUITE" "$PKG_NAME" "$ARM_NAME" "$CMD" <<'PY'
+          import json, sys
+          start, end, peak_kb, samples, rc, label, suite, pkg, arm, cmd = sys.argv[1:11]
+          wall = float(end) - float(start)
+          peak_mb = int(peak_kb) / 1024.0
+
+          # Parse vitest JSON results
+          vr = json.load(open("/tmp/vitest-results.json"))
+          files = len(vr["testResults"])
+          total = vr["numTotalTests"]
+          passed = vr["numPassedTests"]
+          failed = vr["numFailedTests"]
+          pending = vr.get("numPendingTests") or 0
+
+          summary = {
+            "label": label,
+            "suite": suite,
+            "package": pkg,
+            "arm": arm,
+            "cmd": cmd,
+            "test_wall_s": round(wall, 3),
+            "peak_tree_rss_kb": int(peak_kb),
+            "peak_tree_rss_mb": round(peak_mb, 1),
+            "sample_count": int(samples),
+            "test_files": files,
+            "tests": total,
+            "passed": passed,
+            "failed": failed,
+            "skipped_pending": pending,
+            "test_rc": int(rc),
+          }
+          print("::group::BENCH_RESULTS")
+          print(json.dumps(summary, indent=2))
+          print("::endgroup::")
+          json.dump(summary, open("/tmp/bench-summary.json", "w"), indent=2)
+          PY
+
+          echo "::group::Test command output"
+          cat /tmp/test.log
+          echo "::endgroup::"
+
+          exit $RC

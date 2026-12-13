@@ -1,5 +1,5 @@
 {
-  "suite": "helpers",
-  "arm": "vmthreads",
-  "label": "H5B"
+  "suite": "react",
+  "arm": "baseline",
+  "label": "R1A"
 }

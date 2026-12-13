@@ -1,5 +1,5 @@
 {
   "suite": "react",
-  "arm": "vmthreads",
-  "label": "R4A"
+  "arm": "baseline",
+  "label": "R4B"
 }

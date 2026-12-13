@@ -67,6 +67,6 @@ wait "$ROOT"
 rc=$?
 
 printf '%s\n' "$peak" > "$OUT"
-printf 'samples=%s\n' "$samples" > "$OUT.samples"
+printf '%s\n' "$samples" > "$OUT.samples"
 
 exit "$rc"
